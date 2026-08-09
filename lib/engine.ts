@@ -20,6 +20,9 @@ export interface CellParams {
   invert: boolean;
   mode: "mix" | "text" | "block";
   blockThreshold: number; // 0..1 saturation cutoff for solid blocks (mix mode)
+  separation: number; // 0..1 subject isolation strength (0 = off)
+  bgWhite: number; // 0..1 how white/light background cells become
+  centerBias: number; // 0..1 how much a centered position counts as "subject"
   depth: number; // 0..1 how much brightness fades glyph alpha
   jitter: number; // 0..1 glitch / sparkle amount
   flow: number; // 0..1 horizontal word/scan drift speed
@@ -47,6 +50,9 @@ export const DEFAULT_PARAMS: CellParams = {
   invert: false,
   mode: "mix",
   blockThreshold: 0.36,
+  separation: 0,
+  bgWhite: 0.85,
+  centerBias: 0.35,
   depth: 0.7,
   jitter: 0.12,
   flow: 0.25,
@@ -75,6 +81,12 @@ export class CellEngine {
   private fpsAcc = 0;
   private fpsCount = 0;
   private fpsLast = 0;
+  // per-cell scratch buffers (allocated on resize)
+  private aR = new Float32Array(0);
+  private aG = new Float32Array(0);
+  private aB = new Float32Array(0);
+  private aL = new Float32Array(0); // luminance 0..1
+  private aS = new Float32Array(0); // saturation 0..1
 
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
@@ -116,6 +128,12 @@ export class CellEngine {
     this.canvas.height = Math.round(rows * cw);
     this.sample.width = cols;
     this.sample.height = rows;
+    const n = cols * rows;
+    this.aR = new Float32Array(n);
+    this.aG = new Float32Array(n);
+    this.aB = new Float32Array(n);
+    this.aL = new Float32Array(n);
+    this.aS = new Float32Array(n);
   }
 
   private sourceSize(): [number, number] {
@@ -256,16 +274,88 @@ export class CellEngine {
     const drift = Math.floor(time * p.flow * 6);
     const glowPx = p.glow * cw * 0.9;
 
+    // ---- pass 1: adjusted colour + luminance + saturation grid ----
+    const aR = this.aR,
+      aG = this.aG,
+      aB = this.aB,
+      aL = this.aL,
+      aS = this.aS;
+    const N = cols * rows;
+    for (let i = 0, q = 0; i < N; i++, q += 4) {
+      const adj = this.adjust(data[q], data[q + 1], data[q + 2]);
+      aR[i] = adj[0];
+      aG[i] = adj[1];
+      aB[i] = adj[2];
+      const lum = (0.299 * adj[0] + 0.587 * adj[1] + 0.114 * adj[2]) / 255;
+      aL[i] = lum;
+      const mx = adj[0] > adj[1] ? (adj[0] > adj[2] ? adj[0] : adj[2]) : adj[1] > adj[2] ? adj[1] : adj[2];
+      const mn = adj[0] < adj[1] ? (adj[0] < adj[2] ? adj[0] : adj[2]) : adj[1] < adj[2] ? adj[1] : adj[2];
+      aS[i] = mx <= 0 ? 0 : (mx - mn) / mx;
+    }
+
+    // ---- subject isolation setup ----
+    const doSep = p.separation > 0;
+    const sepThresh = 0.1 + p.separation * 0.6; // higher separation -> more becomes background
+    const invCols = cols > 1 ? 1 / (cols - 1) : 0;
+
+    // ---- pass 2: draw ----
     for (let y = 0; y < rows; y++) {
       const wordRowOffset = drift + y * 3;
       for (let x = 0; x < cols; x++) {
-        const idx = (y * cols + x) * 4;
-        let [r, g, b] = this.adjust(data[idx], data[idx + 1], data[idx + 2]);
-        const lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255; // 0..1
-        // saturation estimate
-        const mx = Math.max(r, g, b);
-        const mn = Math.min(r, g, b);
-        const sat = mx <= 0 ? 0 : (mx - mn) / mx;
+        const i = y * cols + x;
+        let r = aR[i],
+          g = aG[i],
+          b = aB[i];
+        const lum = aL[i];
+        const sat = aS[i];
+
+        const px0 = x * cw;
+        const py = y * cw;
+
+        // --- background isolation: light/white tiles with dark text ---
+        if (doSep) {
+          let e = 0;
+          if (x > 0) e += Math.abs(lum - aL[i - 1]);
+          if (x < cols - 1) e += Math.abs(lum - aL[i + 1]);
+          if (y > 0) e += Math.abs(lum - aL[i - cols]);
+          if (y < rows - 1) e += Math.abs(lum - aL[i + cols]);
+          const edgeN = e > 0.7 ? 1 : e / 0.7;
+          const center = 1 - Math.abs(x * invCols - 0.5) * 2; // 1 center .. 0 edge
+          const score = clamp01(0.6 * sat + 0.42 * edgeN + p.centerBias * center);
+          if (score < sepThresh) {
+            const wt = p.bgWhite;
+            const lr = r + (250 - r) * wt;
+            const lg = g + (250 - g) * wt;
+            const lb = b + (250 - b) * wt;
+            ctx.shadowBlur = 0;
+            const cwi = Math.ceil(cw) + 1;
+            if (lum > 0.7) {
+              // bright background -> solid light block
+              ctx.globalAlpha = 1;
+              ctx.fillStyle = `rgb(${lr | 0},${lg | 0},${lb | 0})`;
+              ctx.fillRect(Math.round(px0), Math.round(py), cwi, cwi);
+              continue;
+            }
+            // white tile + dark glyph (high contrast vs the coloured subject)
+            ctx.globalAlpha = 0.94;
+            ctx.fillStyle = `rgb(${lr | 0},${lg | 0},${lb | 0})`;
+            ctx.fillRect(Math.round(px0), Math.round(py), cwi, cwi);
+            let bch: string;
+            if (useWords) {
+              bch = wordChars[(x + wordRowOffset) % wordChars.length];
+              if (bch === " ") bch = "·";
+            } else {
+              let bi = Math.floor(lum * (rampLen - 1));
+              bch = ramp[Math.min(rampLen - 1, Math.max(0, bi))] || "·";
+              if (bch === " ") bch = "·";
+            }
+            const dk = 0.5 + 0.32 * (1 - lum);
+            ctx.globalAlpha = 1;
+            ctx.fillStyle = `rgb(${(lr * (1 - dk)) | 0},${(lg * (1 - dk)) | 0},${(lb * (1 - dk)) | 0})`;
+            ctx.fillText(bch, px0 + cw / 2, py + cw / 2 + cw * 0.02);
+            continue;
+          }
+        }
 
         // jitter / sparkle
         let jx = 0;
@@ -284,8 +374,7 @@ export class CellEngine {
           p.mode === "block" ||
           (p.mode === "mix" && sat >= p.blockThreshold);
 
-        const px = x * cw + jx;
-        const py = y * cw;
+        const px = px0 + jx;
 
         if (isBlock) {
           ctx.globalAlpha = 1;
@@ -386,6 +475,10 @@ export class CellEngine {
 
 function clamp8(v: number) {
   return v < 0 ? 0 : v > 255 ? 255 : v;
+}
+
+function clamp01(v: number) {
+  return v < 0 ? 0 : v > 1 ? 1 : v;
 }
 
 function hash(n: number): number {

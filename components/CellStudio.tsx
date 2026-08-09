@@ -113,6 +113,29 @@ const PRESETS: Preset[] = [
       scanlines: true,
       glow: 0.2,
       inkMode: "cell",
+      separation: 0,
+    },
+  },
+  {
+    name: "Isolate",
+    patch: {
+      palette: "blood",
+      glyphSet: "words",
+      customText: DEFAULT_WORDS,
+      mode: "mix",
+      blockThreshold: 0.34,
+      cell: 15,
+      contrast: 0.34,
+      saturation: 1.45,
+      depth: 0.6,
+      jitter: 0.08,
+      flow: 0.2,
+      scanlines: true,
+      glow: 0.12,
+      inkMode: "cell",
+      separation: 0.55,
+      bgWhite: 0.92,
+      centerBias: 0.4,
     },
   },
 ];
@@ -166,7 +189,8 @@ export default function CellStudio() {
 
   const choosePreset = (p: Preset) => {
     setActivePreset(p.name);
-    update(p.patch);
+    // presets that don't opt into isolation should turn it off
+    update({ separation: 0, ...p.patch });
   };
 
   // ---- source loading ----
@@ -530,6 +554,42 @@ export default function CellStudio() {
                     onChange={(v) => update({ posterize: v })}
                   />
                 )}
+              </div>
+
+              <div className="group">
+                <div className="groupTitle">Subject / Background</div>
+                <Range
+                  label="Separation"
+                  value={params.separation}
+                  min={0}
+                  max={1}
+                  step={0.01}
+                  fmt={(v) => (v <= 0 ? "off" : `${Math.round(v * 100)}%`)}
+                  onChange={(v) => update({ separation: v })}
+                />
+                <Range
+                  label="Background whiteness"
+                  value={params.bgWhite}
+                  min={0}
+                  max={1}
+                  step={0.01}
+                  fmt={(v) => `${Math.round(v * 100)}%`}
+                  onChange={(v) => update({ bgWhite: v })}
+                />
+                <Range
+                  label="Center bias"
+                  value={params.centerBias}
+                  min={0}
+                  max={1}
+                  step={0.01}
+                  fmt={(v) => `${Math.round(v * 100)}%`}
+                  onChange={(v) => update({ centerBias: v })}
+                />
+                <p className="note">
+                  Separation pushes flat / off-center areas to white text cells so
+                  the coloured subject pops. Raise Center bias if your subject is
+                  centered.
+                </p>
               </div>
 
               <div className="group">
