@@ -22,11 +22,18 @@ Built as a mobile-first, **9:16** web app that runs entirely in the browser
     Original with adjustable **posterize**.
   - **Glyphs** — ASCII, Blocks, Dots, Binary, Hatch, Runes, or **Words**: type your own
     text (defaults to the reference’s Arabic tile-words) and it wraps across cells.
+  - **Subject / Background** — isolate the subject so the background turns to
+    white text cells for strong colour contrast. Detect the subject by **Detail**
+    (saturation + edges + centering), **Motion** (moving areas stay coloured,
+    static areas go white — great for handheld clips or a fixed camera), or
+    **Both**. Controls: Separation, Background whiteness, Center bias, and a
+    **Feather** toggle to soften the subject/background boundary.
   - **Grid** — cell size, resolution (SD/HD/Full), and 9:16 framing (Fill / Fit).
   - **Image** — contrast, brightness, saturation, invert.
   - **Animation** — depth (subject pop), glitch/jitter, flow drift, glow, render FPS.
   - **Ink** — glyph colour from the cell or a fixed colour; background colour; scanlines.
-- **Presets** — Reference, Terminal, Neon Blocks, Mono Type, Vapor Dots, Datamosh.
+- **Presets** — Reference, Terminal, Neon Blocks, Mono Type, Vapor Dots, Datamosh,
+  Isolate, Motion Cut.
 - **Export**
   - **Record** the live canvas to **MP4/WebM** (with source audio when available).
   - **Snap** a full-resolution **PNG** still.

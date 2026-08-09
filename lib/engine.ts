@@ -21,8 +21,10 @@ export interface CellParams {
   mode: "mix" | "text" | "block";
   blockThreshold: number; // 0..1 saturation cutoff for solid blocks (mix mode)
   separation: number; // 0..1 subject isolation strength (0 = off)
+  sepMode: "saliency" | "motion" | "both"; // how subject is detected
   bgWhite: number; // 0..1 how white/light background cells become
   centerBias: number; // 0..1 how much a centered position counts as "subject"
+  feather: boolean; // soften the subject/background boundary
   depth: number; // 0..1 how much brightness fades glyph alpha
   jitter: number; // 0..1 glitch / sparkle amount
   flow: number; // 0..1 horizontal word/scan drift speed
@@ -51,8 +53,10 @@ export const DEFAULT_PARAMS: CellParams = {
   mode: "mix",
   blockThreshold: 0.36,
   separation: 0,
+  sepMode: "saliency",
   bgWhite: 0.85,
   centerBias: 0.35,
+  feather: false,
   depth: 0.7,
   jitter: 0.12,
   flow: 0.25,
@@ -87,6 +91,11 @@ export class CellEngine {
   private aB = new Float32Array(0);
   private aL = new Float32Array(0); // luminance 0..1
   private aS = new Float32Array(0); // saturation 0..1
+  private pL = new Float32Array(0); // previous-frame luminance (for motion)
+  private mE = new Float32Array(0); // temporally-smoothed motion energy
+  private aScore = new Float32Array(0); // per-cell subjectness
+  private aScore2 = new Float32Array(0); // blurred scores (feather)
+  private motionPrimed = false;
 
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
@@ -112,6 +121,8 @@ export class CellEngine {
 
   setSource(src: Source) {
     this.source = src;
+    this.motionPrimed = false;
+    this.mE.fill(0);
   }
 
   resize() {
@@ -134,6 +145,11 @@ export class CellEngine {
     this.aB = new Float32Array(n);
     this.aL = new Float32Array(n);
     this.aS = new Float32Array(n);
+    this.pL = new Float32Array(n);
+    this.mE = new Float32Array(n);
+    this.aScore = new Float32Array(n);
+    this.aScore2 = new Float32Array(n);
+    this.motionPrimed = false;
   }
 
   private sourceSize(): [number, number] {
@@ -274,13 +290,17 @@ export class CellEngine {
     const drift = Math.floor(time * p.flow * 6);
     const glowPx = p.glow * cw * 0.9;
 
-    // ---- pass 1: adjusted colour + luminance + saturation grid ----
+    // ---- pass 1: adjusted colour + luminance + saturation grid (+ motion) ----
     const aR = this.aR,
       aG = this.aG,
       aB = this.aB,
       aL = this.aL,
-      aS = this.aS;
+      aS = this.aS,
+      pL = this.pL,
+      mE = this.mE;
     const N = cols * rows;
+    const primed = this.motionPrimed;
+    const mDecay = 0.9; // motion energy fades slowly so a moving subject stays lit
     for (let i = 0, q = 0; i < N; i++, q += 4) {
       const adj = this.adjust(data[q], data[q + 1], data[q + 2]);
       aR[i] = adj[0];
@@ -291,12 +311,74 @@ export class CellEngine {
       const mx = adj[0] > adj[1] ? (adj[0] > adj[2] ? adj[0] : adj[2]) : adj[1] > adj[2] ? adj[1] : adj[2];
       const mn = adj[0] < adj[1] ? (adj[0] < adj[2] ? adj[0] : adj[2]) : adj[1] < adj[2] ? adj[1] : adj[2];
       aS[i] = mx <= 0 ? 0 : (mx - mn) / mx;
+      if (primed) {
+        const d = Math.abs(lum - pL[i]);
+        const decayed = mE[i] * mDecay;
+        mE[i] = d > decayed ? d : decayed;
+      }
+      pL[i] = lum;
     }
+    this.motionPrimed = true;
 
     // ---- subject isolation setup ----
     const doSep = p.separation > 0;
     const sepThresh = 0.1 + p.separation * 0.6; // higher separation -> more becomes background
     const invCols = cols > 1 ? 1 / (cols - 1) : 0;
+
+    // ---- pass 1.5: per-cell subjectness score (saliency / motion / both) ----
+    let scoreBuf = this.aScore;
+    if (doSep) {
+      const mode = p.sepMode;
+      const useMotion = mode === "motion" || mode === "both";
+      const useSal = mode === "saliency" || mode === "both";
+      const mGain = 7;
+      const aScore = this.aScore;
+      for (let y = 0; y < rows; y++) {
+        for (let x = 0; x < cols; x++) {
+          const i = y * cols + x;
+          let s = 0;
+          if (useMotion) {
+            const ms = mE[i] * mGain;
+            s = ms > 1 ? 1 : ms;
+          }
+          if (useSal) {
+            const lum = aL[i];
+            let e = 0;
+            if (x > 0) e += Math.abs(lum - aL[i - 1]);
+            if (x < cols - 1) e += Math.abs(lum - aL[i + 1]);
+            if (y > 0) e += Math.abs(lum - aL[i - cols]);
+            if (y < rows - 1) e += Math.abs(lum - aL[i + cols]);
+            const edgeN = e > 0.7 ? 1 : e / 0.7;
+            const center = 1 - Math.abs(x * invCols - 0.5) * 2;
+            const sal = clamp01(0.6 * aS[i] + 0.42 * edgeN + p.centerBias * center);
+            s = mode === "both" ? (s > sal ? s : sal) : sal;
+          }
+          aScore[i] = s;
+        }
+      }
+      // feather: box-blur the score grid so the boundary follows smooth contours
+      if (p.feather) {
+        const b2 = this.aScore2;
+        for (let y = 0; y < rows; y++) {
+          for (let x = 0; x < cols; x++) {
+            let sum = 0,
+              cnt = 0;
+            for (let dy = -1; dy <= 1; dy++) {
+              const yy = y + dy;
+              if (yy < 0 || yy >= rows) continue;
+              for (let dx = -1; dx <= 1; dx++) {
+                const xx = x + dx;
+                if (xx < 0 || xx >= cols) continue;
+                sum += aScore[yy * cols + xx];
+                cnt++;
+              }
+            }
+            b2[y * cols + x] = sum / cnt;
+          }
+        }
+        scoreBuf = b2;
+      }
+    }
 
     // ---- pass 2: draw ----
     for (let y = 0; y < rows; y++) {
@@ -313,16 +395,17 @@ export class CellEngine {
         const py = y * cw;
 
         // --- background isolation: light/white tiles with dark text ---
+        let subA = 1; // subject opacity (feather blends the boundary)
         if (doSep) {
-          let e = 0;
-          if (x > 0) e += Math.abs(lum - aL[i - 1]);
-          if (x < cols - 1) e += Math.abs(lum - aL[i + 1]);
-          if (y > 0) e += Math.abs(lum - aL[i - cols]);
-          if (y < rows - 1) e += Math.abs(lum - aL[i + cols]);
-          const edgeN = e > 0.7 ? 1 : e / 0.7;
-          const center = 1 - Math.abs(x * invCols - 0.5) * 2; // 1 center .. 0 edge
-          const score = clamp01(0.6 * sat + 0.42 * edgeN + p.centerBias * center);
-          if (score < sepThresh) {
+          const score = scoreBuf[i];
+          let bgAmount: number;
+          if (p.feather) {
+            // smooth ramp centered on the threshold
+            bgAmount = clamp01((sepThresh - score) / 0.14 + 0.5);
+          } else {
+            bgAmount = score < sepThresh ? 1 : 0;
+          }
+          if (bgAmount > 0) {
             const wt = p.bgWhite;
             const lr = r + (250 - r) * wt;
             const lg = g + (250 - g) * wt;
@@ -334,26 +417,27 @@ export class CellEngine {
               ctx.globalAlpha = 1;
               ctx.fillStyle = `rgb(${lr | 0},${lg | 0},${lb | 0})`;
               ctx.fillRect(Math.round(px0), Math.round(py), cwi, cwi);
-              continue;
-            }
-            // white tile + dark glyph (high contrast vs the coloured subject)
-            ctx.globalAlpha = 0.94;
-            ctx.fillStyle = `rgb(${lr | 0},${lg | 0},${lb | 0})`;
-            ctx.fillRect(Math.round(px0), Math.round(py), cwi, cwi);
-            let bch: string;
-            if (useWords) {
-              bch = wordChars[(x + wordRowOffset) % wordChars.length];
-              if (bch === " ") bch = "·";
             } else {
-              let bi = Math.floor(lum * (rampLen - 1));
-              bch = ramp[Math.min(rampLen - 1, Math.max(0, bi))] || "·";
-              if (bch === " ") bch = "·";
+              // white tile + dark glyph (high contrast vs the coloured subject)
+              ctx.globalAlpha = 0.94;
+              ctx.fillStyle = `rgb(${lr | 0},${lg | 0},${lb | 0})`;
+              ctx.fillRect(Math.round(px0), Math.round(py), cwi, cwi);
+              let bch: string;
+              if (useWords) {
+                bch = wordChars[(x + wordRowOffset) % wordChars.length];
+                if (bch === " ") bch = "·";
+              } else {
+                let bi = Math.floor(lum * (rampLen - 1));
+                bch = ramp[Math.min(rampLen - 1, Math.max(0, bi))] || "·";
+                if (bch === " ") bch = "·";
+              }
+              const dk = 0.5 + 0.32 * (1 - lum);
+              ctx.globalAlpha = 1;
+              ctx.fillStyle = `rgb(${(lr * (1 - dk)) | 0},${(lg * (1 - dk)) | 0},${(lb * (1 - dk)) | 0})`;
+              ctx.fillText(bch, px0 + cw / 2, py + cw / 2 + cw * 0.02);
             }
-            const dk = 0.5 + 0.32 * (1 - lum);
-            ctx.globalAlpha = 1;
-            ctx.fillStyle = `rgb(${(lr * (1 - dk)) | 0},${(lg * (1 - dk)) | 0},${(lb * (1 - dk)) | 0})`;
-            ctx.fillText(bch, px0 + cw / 2, py + cw / 2 + cw * 0.02);
-            continue;
+            if (bgAmount >= 0.999) continue;
+            subA = 1 - bgAmount; // boundary: draw subject semi-transparent over white
           }
         }
 
@@ -377,7 +461,7 @@ export class CellEngine {
         const px = px0 + jx;
 
         if (isBlock) {
-          ctx.globalAlpha = 1;
+          ctx.globalAlpha = subA;
           ctx.fillStyle = `rgb(${qr},${qg},${qb})`;
           ctx.fillRect(Math.round(px), Math.round(py), Math.ceil(cw) + 1, Math.ceil(cw) + 1);
           continue;
@@ -386,7 +470,7 @@ export class CellEngine {
         // text tile
         if (p.bgOn) {
           // subtle darkened tile bg from cell color for depth
-          ctx.globalAlpha = 0.22;
+          ctx.globalAlpha = 0.22 * subA;
           ctx.fillStyle = `rgb(${qr},${qg},${qb})`;
           ctx.fillRect(Math.round(px), Math.round(py), Math.ceil(cw) + 1, Math.ceil(cw) + 1);
         }
@@ -407,7 +491,7 @@ export class CellEngine {
 
         const ink = inkFixed || [qr, qg, qb];
         let a = p.depth > 0 ? 0.28 + (1 - p.depth) * 0.72 + lum * p.depth * 0.72 : 1;
-        a = Math.min(1, a + boost);
+        a = Math.min(1, a + boost) * subA;
         ctx.globalAlpha = a;
         ctx.fillStyle = `rgb(${ink[0]},${ink[1]},${ink[2]})`;
         if (glowPx > 0.2) {

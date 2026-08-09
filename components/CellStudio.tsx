@@ -134,8 +134,33 @@ const PRESETS: Preset[] = [
       glow: 0.12,
       inkMode: "cell",
       separation: 0.55,
+      sepMode: "saliency",
       bgWhite: 0.92,
       centerBias: 0.4,
+      feather: true,
+    },
+  },
+  {
+    name: "Motion Cut",
+    patch: {
+      palette: "blood",
+      glyphSet: "words",
+      customText: DEFAULT_WORDS,
+      mode: "mix",
+      blockThreshold: 0.34,
+      cell: 15,
+      contrast: 0.32,
+      saturation: 1.4,
+      depth: 0.6,
+      jitter: 0.08,
+      flow: 0.18,
+      scanlines: true,
+      glow: 0.12,
+      inkMode: "cell",
+      separation: 0.45,
+      sepMode: "motion",
+      bgWhite: 0.92,
+      feather: true,
     },
   },
 ];
@@ -190,7 +215,7 @@ export default function CellStudio() {
   const choosePreset = (p: Preset) => {
     setActivePreset(p.name);
     // presets that don't opt into isolation should turn it off
-    update({ separation: 0, ...p.patch });
+    update({ separation: 0, sepMode: "saliency", feather: false, ...p.patch });
   };
 
   // ---- source loading ----
@@ -567,6 +592,26 @@ export default function CellStudio() {
                   fmt={(v) => (v <= 0 ? "off" : `${Math.round(v * 100)}%`)}
                   onChange={(v) => update({ separation: v })}
                 />
+                <div className="field">
+                  <label>Detect subject by</label>
+                  <div className="segmented">
+                    {(
+                      [
+                        ["saliency", "Detail"],
+                        ["motion", "Motion"],
+                        ["both", "Both"],
+                      ] as const
+                    ).map(([m, lbl]) => (
+                      <button
+                        key={m}
+                        className={params.sepMode === m ? "on" : ""}
+                        onClick={() => update({ sepMode: m })}
+                      >
+                        {lbl}
+                      </button>
+                    ))}
+                  </div>
+                </div>
                 <Range
                   label="Background whiteness"
                   value={params.bgWhite}
@@ -576,19 +621,30 @@ export default function CellStudio() {
                   fmt={(v) => `${Math.round(v * 100)}%`}
                   onChange={(v) => update({ bgWhite: v })}
                 />
-                <Range
-                  label="Center bias"
-                  value={params.centerBias}
-                  min={0}
-                  max={1}
-                  step={0.01}
-                  fmt={(v) => `${Math.round(v * 100)}%`}
-                  onChange={(v) => update({ centerBias: v })}
-                />
+                {params.sepMode !== "motion" && (
+                  <Range
+                    label="Center bias"
+                    value={params.centerBias}
+                    min={0}
+                    max={1}
+                    step={0.01}
+                    fmt={(v) => `${Math.round(v * 100)}%`}
+                    onChange={(v) => update({ centerBias: v })}
+                  />
+                )}
+                <div className="toggles">
+                  <button
+                    className={`toggle ${params.feather ? "on" : ""}`}
+                    onClick={() => update({ feather: !params.feather })}
+                  >
+                    Feather edge <span className="pip" />
+                  </button>
+                </div>
                 <p className="note">
-                  Separation pushes flat / off-center areas to white text cells so
-                  the coloured subject pops. Raise Center bias if your subject is
-                  centered.
+                  <b>Motion</b> keeps moving areas as the coloured subject and turns
+                  static areas to white cells — best for handheld clips or a still
+                  camera. <b>Detail</b> uses saturation, edges &amp; centering.
+                  <b> Feather</b> softens the subject/background boundary.
                 </p>
               </div>
 
