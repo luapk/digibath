@@ -1,0 +1,10 @@
+{
+  "name": "Shift Bank",
+  "short_name": "Shift Bank",
+  "description": "Track your rota and the money you're owed",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#ffffff",
+  "theme_color": "#0d9488",
+  "icons": []
+}
