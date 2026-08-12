@@ -1,12 +1,12 @@
 "use client";
 
 import Link from "next/link";
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { addDays, mondayOfWeek } from "@/lib/date";
 import { compressImageToBase64 } from "@/lib/image";
 import { parseRotaCell } from "@/lib/parseShift";
 import { getSettings, getShifts, makeId, saveShifts } from "@/lib/storage";
-import type { Shift } from "@/lib/types";
+import type { Settings, Shift } from "@/lib/types";
 
 type Row = {
   date: string;
@@ -21,7 +21,7 @@ type Row = {
 type Stage = "idle" | "working" | "review" | "error";
 
 export default function UploadPage() {
-  const settings = useMemo(() => getSettings(), []);
+  const [settings, setSettings] = useState<Settings | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const [stage, setStage] = useState<Stage>("idle");
@@ -30,15 +30,22 @@ export default function UploadPage() {
   const [rows, setRows] = useState<Row[]>([]);
   const [saved, setSaved] = useState(false);
 
+  useEffect(() => {
+    setSettings(getSettings());
+  }, []);
+
+  if (!settings) return null;
+  const currentSettings = settings;
+
   function buildRows(cells: string[], startDate: string): Row[] {
     return cells.map((raw, i) => {
-      const parsed = parseRotaCell(raw, settings.defaultCloseTime);
+      const parsed = parseRotaCell(raw, currentSettings.defaultCloseTime);
       return {
         date: addDays(startDate, i),
         raw,
         include: parsed.kind === "shift",
         start: parsed.kind === "shift" ? parsed.start : "17:00",
-        end: parsed.kind === "shift" ? parsed.end : settings.defaultCloseTime,
+        end: parsed.kind === "shift" ? parsed.end : currentSettings.defaultCloseTime,
         inferredEnd: parsed.kind === "shift" ? parsed.inferredEnd : false,
         needsReview: parsed.kind === "unrecognized",
       };
@@ -53,14 +60,14 @@ export default function UploadPage() {
       const res = await fetch("/api/parse-rota", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ imageBase64: base64, mediaType, name: settings.name }),
+        body: JSON.stringify({ imageBase64: base64, mediaType, name: currentSettings.name }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Something went wrong.");
 
       if (!data.cells || data.cells.length === 0) {
         setErrorMessage(
-          `Couldn't find "${settings.name}" on this rota. Try a clearer, straighter photo, or check the name in Settings.`,
+          `Couldn't find "${currentSettings.name}" on this rota. Try a clearer, straighter photo, or check the name in Settings.`,
         );
         setStage("error");
         return;
